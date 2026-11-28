@@ -13,6 +13,10 @@
 #
 # Change the container name "dispatcharr" if yours differs (docker ps to check).
 #
+# `docker exec` runs as root. Without the two no-bytecode lines below, importing
+# patch.py would leave a root-owned __pycache__ in the installed plugin folder,
+# and Dispatcharr's next plugin import would then fail with "Permission denied".
+#
 # How to read the output:
 #   * AIRING NOW      = would the series be on the daily list if a sweep ran
 #                       now, and which rule decides (TMDB schedule, or stored
@@ -27,9 +31,11 @@
 # episode is still missing, the provider simply hasn't posted it yet.
 
 docker exec -i \
+  -e PYTHONDONTWRITEBYTECODE=1 \
   -e TITLE="Example Show" \
   -e ID="" \
   dispatcharr python manage.py shell << 'PY'
+import sys; sys.dont_write_bytecode = True  # never leave root-owned __pycache__ in /data/plugins
 import os, time, importlib, importlib.util
 from datetime import timedelta
 try:

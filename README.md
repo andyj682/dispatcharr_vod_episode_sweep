@@ -240,13 +240,16 @@ required.
 - `CoreSettings` row `dispatcharr_vod_episode_sweep_watchlist` — the durable
   `{series_pk: last_seen}` map, the last sweep and retry summaries, and (1.2.0)
   the last sweep's due set, carried-over counts, ignored-refresh counts and the
-  new-to-the-watchlist queue. Older releases read the same row and ignore the
-  new fields.
+  new-to-the-watchlist queue. From 1.3.0 it also holds the public `airing`
+  field (see below). Older releases read the same row and ignore the new
+  fields.
 - `CoreSettings` row `dispatcharr_vod_episode_sweep_tmdb` (1.2.0) — cached TMDB
   schedules (name, first-air year, status, last/next episode dates) keyed by
   TMDB id.
 - Redis key `vodsweep:daily:<YYYY-MM-DD>` — the once-per-day claim shared by both
   triggers so exactly one sweep runs each day (36h TTL, self-expiring).
+- Redis key `vodsweep:run` (1.2.1) — held while a sweep or manual retry decides
+  and queues its work, so a second one can't start beside it (30-minute TTL).
 - A `django_celery_beat` `PeriodicTask` named `dispatcharr_vod_episode_sweep`
   (daily cron at the sweep hour, routed to the `dvr` queue) → the plugin task
   `dispatcharr_vod_episode_sweep.run_sweep`. Removed when the plugin is
@@ -258,6 +261,47 @@ run) and only enqueues Dispatcharr's core `batch_refresh_series_episodes` task �
 which does the provider work on the default worker. See `DESIGN.md` for why the
 scheduled task must be routed to the `dvr` queue (prefork-worker task
 registration).
+
+## For other plugins: the `airing` field (1.3.0)
+
+Other plugins may read which watched shows are airing, for example to focus
+their own work on current episodes. It's a public, read-only contract: read it,
+never write it.
+
+Where: the `airing` key of the `CoreSettings` row
+`dispatcharr_vod_episode_sweep_watchlist`.
+
+```json
+"airing": {
+  "v": 1,
+  "at": 1764230400.0,
+  "series": {"12345": "airing", "67890": "soon"}
+}
+```
+
+- `series` maps a Dispatcharr `Series.id` (as a string) to `"airing"` or
+  `"soon"`, for watched series only. Series in neither state are left out.
+  - `"airing"`: an episode aired recently. With TMDB data, within the **Airing
+    window** (10 days by default), or a "next episode" date that has arrived;
+    without it, a stored episode air date or a newly listed episode within the
+    **Fallback airing window** (14 days by default).
+  - `"soon"`: nothing aired recently, but the next episode is due within 3 days
+    (TMDB), or a stored air date is in the future.
+  - Shows classified from stored data alone can read as `"airing"` after a
+    provider adds old seasons, so a reader should expect a few extra entries.
+- `at` is when the sweep that wrote it started (Unix time). The field is
+  rewritten by every daily sweep, so treat it as stale if `at` is more than
+  about two days old: sweeps may have stopped.
+- `v` is the contract version. It changes only for a change a reader must
+  handle; ignore the field if you don't recognize the version.
+- **No signal** is a normal state, not an error: the key is missing (before
+  1.3.0 or no sweep yet), `null` (**Prioritize refresh by airing status** is
+  off, or the watchlist was cleared), or this plugin isn't installed. A reader
+  should keep working without it.
+- It's written once per sweep, about when the sweep starts queueing refreshes,
+  not when they finish. The refreshes and automatic retries carry on for a while
+  afterward, so work that depends on newly listed episodes should run later in
+  the day, or overnight.
 
 ---
 

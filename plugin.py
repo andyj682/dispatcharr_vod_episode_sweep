@@ -56,7 +56,7 @@ class Plugin:
     # UI title only. README / repo / zip keep the fuller "Dispatcharr VOD
     # Episode Sweep" name; "Dispatcharr" is redundant inside the Dispatcharr UI.
     name = "VOD Episode Sweep"
-    version = "1.2.1"
+    version = "1.3.0"
     description = (
         "Learns which VOD series a client syncs and refreshes ALL of each watched "
         "show's provider/category relations so new episodes stop going missing. "

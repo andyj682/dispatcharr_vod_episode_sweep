@@ -2876,6 +2876,146 @@ def test_long_actions_run_in_the_background():
                                      "clear_watchlist")))
 
 
+# --------------------------------------------------------------------------- #
+# 1.3.0: the public "airing" field
+# --------------------------------------------------------------------------- #
+
+def test_airing_states_tmdb():
+    print("test_airing_states_tmdb")
+    d = lambda n: (_TODAY + _td(days=n)).isoformat()
+    cases = [
+        ("aired 2 days ago", {"last": d(-2)}, "airing"),
+        ("aired 'tomorrow' (time zone skew)", {"last": d(1)}, "airing"),
+        ("on a break, next in 2 days", {"last": d(-40), "next": d(2)}, "soon"),
+        ("next airs today", {"last": d(-40), "next": d(0)}, "airing"),
+        ("cached next already passed", {"last": d(-40), "next": d(-1)}, "airing"),
+        ("next in 10 days", {"last": d(-40), "next": d(10)}, None),
+        ("long gone", {"last": d(-40)}, None),
+        ("no entry", None, None),
+    ]
+    for label, entry, want in cases:
+        got = patch.tmdb_airing_state(entry, _TODAY, 10)
+        check(f"TMDB {label}: {want}", got == want)
+        check(f"TMDB {label}: hot iff a state",
+              patch.tmdb_hot(entry, _TODAY, 10) == (want is not None))
+
+
+def test_airing_states_fallback():
+    print("test_airing_states_fallback")
+    cases = [
+        ("air date 5 days ago", {"last_air": _TODAY - _td(days=5)}, "airing"),
+        ("air date in 3 days", {"last_air": _TODAY + _td(days=3)}, "soon"),
+        ("old air date, episode first seen 2 days ago",
+         {"last_air": _TODAY - _td(days=200), "last_new": _NOW - 2 * _DAY}, "airing"),
+        ("future air date, episode first seen yesterday",
+         {"last_air": _TODAY + _td(days=3), "last_new": _NOW - _DAY}, "airing"),
+        ("old air date, nothing new", {"last_air": _TODAY - _td(days=200)}, None),
+        ("no signals", {}, None),
+    ]
+    for label, sig, want in cases:
+        got = patch.fallback_airing_state(sig, _TODAY, _NOW, 14)
+        check(f"stored {label}: {want}", got == want)
+        check(f"stored {label}: hot iff a state",
+              patch.fallback_hot(sig, _TODAY, _NOW, 14) == (want is not None))
+
+
+def test_classify_airing_matches_hot():
+    print("test_classify_airing_matches_hot")
+    cfg = _cfg()
+    signals = {
+        1: {"name": "EN - Alpha Show", "year": 2020, "tmdb_id": "11"},
+        2: {"name": "EN - Beta Show", "year": 2020, "tmdb_id": "22"},
+        3: {"name": "EN - Gamma Show", "year": 2020, "tmdb_id": None,
+            "last_air": _TODAY + _td(days=2)},
+        4: {"name": "EN - Delta Show", "year": 2020, "tmdb_id": None,
+            "last_air": _TODAY - _td(days=200)},
+    }
+    items = {
+        "11": {"name": "Alpha Show", "year": 2020, "last": (_TODAY - _td(days=2)).isoformat()},
+        "22": {"name": "Beta Show", "year": 2020, "last": (_TODAY - _td(days=40)).isoformat(),
+               "next": (_TODAY + _td(days=1)).isoformat()},
+    }
+    states, counts = patch.classify_airing([1, 2, 3, 4], signals, items, cfg, _TODAY, _NOW)
+    check("airing, soon (TMDB) and soon (stored) told apart; the rest left out",
+          states == {1: "airing", 2: "soon", 3: "soon"})
+    hot, hot_counts = patch.classify_hot([1, 2, 3, 4], signals, items, cfg, _TODAY, _NOW)
+    check("the daily-refresh set is exactly the published series",
+          hot == set(states) and hot_counts == counts)
+
+
+def _airing_sweep(settings=None, signals=None):
+    reset(settings=settings or {})
+    seed_relations()
+    patch._observe(11)   # series 100
+    patch._observe(21)   # series 200
+    saved = (patch._series_signals, patch._now_local)
+    patch._series_signals = signals or (lambda pks: {
+        100: {"last_air": _TODAY - _td(days=2)},
+        200: {"last_air": _TODAY + _td(days=2)},
+    })
+    patch._now_local = lambda: _dt(2026, 11, 2, 8, 0, 0)
+    try:
+        return patch.run_sweep_impl()
+    finally:
+        patch._series_signals, patch._now_local = saved
+
+
+def test_sweep_publishes_airing():
+    print("test_sweep_publishes_airing")
+    import json
+    summary = _airing_sweep()
+    rec = patch.get_watchlist(force=True).get("airing")
+    check("the sweep publishes the contract shape",
+          rec == {"v": 1, "at": summary["at_epoch"],
+                  "series": {"100": "airing", "200": "soon"}})
+    check("...keyed by Series.id as strings, JSON-safe",
+          json.loads(json.dumps(rec)) == rec)
+
+    # A blocked sweep writes nothing, so the last list stands.
+    ENV.redis[patch.RUN_LOCK_KEY] = "someone-else"
+    patch.run_sweep_impl()
+    check("a sweep that doesn't run leaves the field alone",
+          patch.get_watchlist(force=True).get("airing") == rec)
+    del ENV.redis[patch.RUN_LOCK_KEY]
+
+    patch.clear_watchlist()
+    check("Clear watchlist clears it", patch.get_watchlist(force=True).get("airing") is None)
+
+
+def test_airing_absent_with_tiering_off():
+    print("test_airing_absent_with_tiering_off")
+    _airing_sweep()
+    check("published with tiering on",
+          patch.get_watchlist(force=True).get("airing") is not None)
+    ENV.settings["tiered_refresh"] = False
+    patch.invalidate_config_cache()
+    saved = (patch._series_signals, patch._now_local)
+    patch._series_signals = lambda pks: {100: {"last_air": _TODAY - _td(days=2)}}
+    patch._now_local = lambda: _dt(2026, 11, 3, 8, 0, 0)
+    try:
+        patch.run_sweep_impl()
+    finally:
+        patch._series_signals, patch._now_local = saved
+    check("tiering off: the field is removed, not left stale",
+          patch.get_watchlist(force=True).get("airing") is None)
+
+
+def test_airing_field_reads_and_empty_watchlist():
+    print("test_airing_field_reads_and_empty_watchlist")
+    reset()
+    ENV.coresettings[patch.WATCHLIST_CORE_KEY] = {"series": {}}
+    check("a row from before 1.3.0 reads as no field",
+          patch.get_watchlist(force=True).get("airing") is None)
+    rec = {"v": 1, "at": 1.0, "series": {"5": "airing"}}
+    ENV.coresettings[patch.WATCHLIST_CORE_KEY] = {"series": {}, "airing": rec}
+    patch._invalidate_watchlist_cache()
+    check("the row parser keeps the field", patch.get_watchlist(force=True).get("airing") == rec)
+    summary = patch.run_sweep_impl()
+    check("an empty watchlist publishes an empty list, not an old one",
+          patch.get_watchlist(force=True).get("airing")
+          == {"v": 1, "at": summary["at_epoch"], "series": {}})
+
+
 if __name__ == "__main__":
     test_observation_records_and_dedupes()
     test_wrapper_passthrough()
@@ -2935,6 +3075,12 @@ if __name__ == "__main__":
     test_run_lock_owner_and_fail_open()
     test_progress_is_reported_and_harmless()
     test_long_actions_run_in_the_background()
+    test_airing_states_tmdb()
+    test_airing_states_fallback()
+    test_classify_airing_matches_hot()
+    test_sweep_publishes_airing()
+    test_airing_absent_with_tiering_off()
+    test_airing_field_reads_and_empty_watchlist()
     test_enqueue_failure_tolerated()
     test_series_id_mode_detection()
     test_v033_series_id_is_the_series_pk()

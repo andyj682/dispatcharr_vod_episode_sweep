@@ -205,6 +205,11 @@ RUN_LOCK_KEY = "vodsweep:run"
 RUN_LOCK_TTL = 1800
 RUN_LOCK_BUSY = "another sweep or retry is still running"
 
+# Public, read-only contract for other plugins (1.3.0): which watched series
+# each sweep found airing or about to air. Bump only for a change a reader
+# must handle; see README "For other plugins".
+AIRING_CONTRACT_VERSION = 1
+
 # --- Tiered refresh (1.2.0) -------------------------------------------------
 # Most watched shows are not airing, so refreshing every relation every day
 # spends nearly all of the provider budget on shows that cannot have changed.
@@ -528,12 +533,15 @@ def is_enabled() -> bool:
 #         "chances": {"<pk>": [ignored_bump_count, last_counted_epoch]},
 #         "pending_new": [<pk>, ...],          # new to the watchlist, not yet swept
 #         "due": {"at_epoch": <sweep start>, "pairs": {"<acct>:<pk>": tier}},
-#         "misses": {"<acct>:<pk>": <runs due and missed>}}
+#         "misses": {"<acct>:<pk>": <runs due and missed>},
+#         # 1.3.0 -- PUBLIC (other plugins read it; see README):
+#         "airing": {"v": 1, "at": <sweep start>,
+#                    "series": {"<pk>": "airing" | "soon"}} | None}
 
 def _empty_watchlist() -> dict:
     return {"series": {}, "last_sweep": None, "last_retry": None,
             "chances": {}, "pending_new": [], "due": None, "misses": {},
-            "chain": None}
+            "chain": None, "airing": None}
 
 
 def _read_watchlist_raw() -> dict:
@@ -557,8 +565,10 @@ def _read_watchlist_raw() -> dict:
     pending = val.get("pending_new")
     due = val.get("due")
     chain = val.get("chain")
+    airing = val.get("airing")
     return {
         "chain": chain if isinstance(chain, dict) else None,
+        "airing": airing if isinstance(airing, dict) else None,
         "series": series,
         "last_sweep": val.get("last_sweep"),
         "last_retry": val.get("last_retry"),
@@ -669,6 +679,7 @@ def clear_watchlist() -> int:
         data["due"] = None
         data["misses"] = {}
         data["chain"] = None   # a running retry chain stops at its next pass
+        data["airing"] = None  # nothing is watched, so nothing is airing
         return True
 
     _mutate_watchlist(_mut)
@@ -1077,25 +1088,31 @@ def tmdb_sane(series_name, series_year, entry) -> bool:
     return bool(mine & theirs)
 
 
-def tmdb_hot(entry, today, aired_days, upcoming_days=HOT_UPCOMING_DAYS) -> bool:
-    """Airing by TMDB's schedule: an episode aired within `aired_days`, or the
-    next one airs within `upcoming_days`.
+def tmdb_airing_state(entry, today, aired_days, upcoming_days=HOT_UPCOMING_DAYS):
+    """"airing", "soon" or None by TMDB's schedule.
 
-    A cached "next episode" date that has since passed still counts until it
-    is `aired_days` old, so a show can't drop out of hot just because the
-    cache hasn't caught up with the premiere yet.
+    "airing": an episode aired within `aired_days`. "soon": none did, but the
+    next one airs within `upcoming_days`. A cached "next episode" date that
+    has since passed (or is today) reads as "airing" until it is `aired_days`
+    old, so a show can't drop out just because the cache hasn't caught up
+    with the premiere yet.
     """
     from datetime import timedelta
     if not entry:
-        return False
+        return None
     lo = today - timedelta(days=aired_days)
     last = _to_date(entry.get("last"))
     if last is not None and lo <= last <= today + timedelta(days=1):
-        return True
+        return "airing"
     nxt = _to_date(entry.get("next"))
     if nxt is not None and lo <= nxt <= today + timedelta(days=upcoming_days):
-        return True
-    return False
+        return "airing" if nxt <= today else "soon"
+    return None
+
+
+def tmdb_hot(entry, today, aired_days, upcoming_days=HOT_UPCOMING_DAYS) -> bool:
+    """Hot (on the daily refresh) by TMDB's schedule: airing or soon."""
+    return tmdb_airing_state(entry, today, aired_days, upcoming_days) is not None
 
 
 def tmdb_recheck_seconds(entry, today, aired_days) -> float:
@@ -1123,24 +1140,33 @@ def tmdb_recheck_seconds(entry, today, aired_days) -> float:
     return 7 * day
 
 
-def fallback_hot(signals, today, now_epoch, days) -> bool:
-    """Airing by stored data, for a series TMDB has nothing usable for.
+def fallback_airing_state(signals, today, now_epoch, days):
+    """"airing", "soon" or None by stored data, for a series TMDB has nothing
+    usable for.
 
-    Hot when an episode's stored air date falls within `days` (or in the
-    future), or an episode was first seen within `days`. "First seen" is only
-    trustworthy over short windows: most stored episodes were first fetched
-    when this plugin began refreshing everything.
+    "airing": an episode's stored air date falls within the last `days`, or an
+    episode was first seen within `days`. "soon": neither, but a stored air
+    date is in the future. "First seen" is only trustworthy over short
+    windows: most stored episodes were first fetched when this plugin began
+    refreshing everything.
     """
     from datetime import timedelta
     if not signals:
-        return False
+        return None
     last_air = _to_date(signals.get("last_air"))
-    if last_air is not None and last_air >= today - timedelta(days=days):
-        return True
+    if last_air is not None and today - timedelta(days=days) <= last_air <= today:
+        return "airing"
     last_new = _epoch_of(signals.get("last_new"))
     if last_new is not None and last_new >= now_epoch - days * 86400.0:
-        return True
-    return False
+        return "airing"
+    if last_air is not None and last_air > today:
+        return "soon"
+    return None
+
+
+def fallback_hot(signals, today, now_epoch, days) -> bool:
+    """Hot (on the daily refresh) by stored data: airing or soon."""
+    return fallback_airing_state(signals, today, now_epoch, days) is not None
 
 
 def _norm_tmdb_id(value):
@@ -1151,13 +1177,14 @@ def _norm_tmdb_id(value):
     return s if s.isdigit() and s != "0" else None
 
 
-def classify_hot(series_pks, signals, tmdb_items, cfg, today, now_epoch):
-    """(hot series set, counts) -- which watched series are airing.
+def classify_airing(series_pks, signals, tmdb_items, cfg, today, now_epoch):
+    """({series_pk: "airing" | "soon"}, counts) for the watched series on the
+    daily refresh. Series in neither state are left out.
 
     `counts`: tmdb (hot by TMDB), fallback (hot by stored dates), known (with a
     usable TMDB entry), mismatch (TMDB entry rejected by the sanity check).
     """
-    hot = set()
+    states = {}
     counts = {"tmdb": 0, "fallback": 0, "known": 0, "mismatch": 0}
     for pk in series_pks:
         sig = signals.get(pk) or {}
@@ -1168,15 +1195,34 @@ def classify_hot(series_pks, signals, tmdb_items, cfg, today, now_epoch):
         if entry and not entry.get("err"):
             if tmdb_sane(sig.get("name"), sig.get("year"), entry):
                 counts["known"] += 1
-                if tmdb_hot(entry, today, cfg["hot_aired_days"]):
-                    hot.add(pk)
+                state = tmdb_airing_state(entry, today, cfg["hot_aired_days"])
+                if state:
+                    states[pk] = state
                     counts["tmdb"] += 1
                 continue
             counts["mismatch"] += 1
-        if fallback_hot(sig, today, now_epoch, cfg["fallback_hot_days"]):
-            hot.add(pk)
+        state = fallback_airing_state(sig, today, now_epoch, cfg["fallback_hot_days"])
+        if state:
+            states[pk] = state
             counts["fallback"] += 1
-    return hot, counts
+    return states, counts
+
+
+def classify_hot(series_pks, signals, tmdb_items, cfg, today, now_epoch):
+    """(hot series set, counts) -- which watched series are on the daily
+    refresh, airing or soon. See classify_airing."""
+    states, counts = classify_airing(series_pks, signals, tmdb_items, cfg, today, now_epoch)
+    return set(states), counts
+
+
+def airing_record(states, at_epoch):
+    """The public `airing` field (contract v1, see README "For other plugins"):
+    {"v": 1, "at": <sweep start epoch>, "series": {"<Series.id>": state}}."""
+    return {
+        "v": AIRING_CONTRACT_VERSION,
+        "at": at_epoch,
+        "series": {str(pk): st for pk, st in sorted((states or {}).items())},
+    }
 
 
 def update_misses(prev_pairs, prev_epoch, rows, misses):
@@ -1880,16 +1926,20 @@ def _prune_expired(ttl_seconds, visible=None):
 
 
 def _record_sweep_state(summary, due_pairs=None, misses=None, dispatched=None,
-                        chain=None) -> None:
+                        chain=None, airing=None) -> None:
     """Persist a sweep's record, its due set and carried-over counts together,
     so staleness audits always read a due set that matches `last_sweep`.
 
     `dispatched` is the set of series pks actually sent to a provider; those
     leave the "new to the watchlist" queue. A new series whose only provider
     was unreachable stays queued for the next run.
+
+    `airing` is the public field (`airing_record`), or None with tiering off:
+    always written, so a reader never sees an old list as current.
     """
     def _mut(data):
         data["last_sweep"] = summary
+        data["airing"] = airing
         # Always written: a new sweep replaces (and so stops) any older chain.
         data["chain"] = chain
         if due_pairs is not None:
@@ -2115,7 +2165,9 @@ def run_sweep_impl(progress=None) -> dict:
         pks = [int(k) for k in data.get("series", {}).keys() if str(k).isdigit()]
         summary["watched"] = len(pks)
         if not pks:
-            _record_sweep_state(summary, due_pairs={}, misses={})
+            _record_sweep_state(
+                summary, due_pairs={}, misses={},
+                airing=airing_record({}, summary["at_epoch"]) if cfg["tiered"] else None)
             _write_debug_file(last_sweep=summary)
             logger.info("[VOD-SWEEP] sweep: watchlist empty, nothing to do")
             return summary
@@ -2148,13 +2200,17 @@ def run_sweep_impl(progress=None) -> dict:
         if cfg["tiered"]:
             signals = _series_signals(pks)
             items = _read_tmdb_cache()["items"] if cfg["tmdb_key"] else {}
-            hot, hot_counts = classify_hot(pks, signals, items, cfg, today, now_epoch)
+            airing_states, hot_counts = classify_airing(
+                pks, signals, items, cfg, today, now_epoch)
+            hot = set(airing_states)
+            airing = airing_record(airing_states, summary["at_epoch"])
             summary["tmdb_known"] = hot_counts["known"]
             summary["tmdb_ids"] = sum(
                 1 for s in signals.values() if _norm_tmdb_id(s.get("tmdb_id")))
             summary["tmdb_mismatch"] = hot_counts["mismatch"]
         else:
             hot = set()
+            airing = None
         due, noisy = compute_due(rows, hot, cfg, today, now_epoch,
                                  pending_new=data.get("pending_new") or (),
                                  misses=misses)
@@ -2221,7 +2277,7 @@ def run_sweep_impl(progress=None) -> dict:
             schedule_tmdb_refresh(TMDB_FIRST_DELAY_SECONDS, reason="after sweep")
 
         _record_sweep_state(summary, due_pairs=due_pairs, misses=misses,
-                            dispatched=dispatched, chain=chain)
+                            dispatched=dispatched, chain=chain, airing=airing)
         _write_debug_file(last_sweep=summary)
         logger.info(
             "[VOD-SWEEP] sweep done: %s watched, %s due %s, %s account(s), %s "

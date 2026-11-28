@@ -549,3 +549,33 @@ they are queued by the chain, never by a click, and the chain already stops
 superseded and duplicate passes on its own. Release checks the token, so a run
 whose lock expired never deletes someone else's. Without Redis, runs go ahead
 unlocked, matching the plugin's fail-open rule everywhere else.
+
+## The public `airing` field (v1.3.0)
+
+A second plugin wanted to focus its own nightly work on shows that are airing.
+It could have re-derived that from this plugin's TMDB cache and due set, but
+both are internal and would have tied it to this plugin's rules. Instead the
+sweep publishes its conclusion: `{"v": 1, "at": <sweep start>, "series":
+{"<Series.id>": "airing" | "soon"}}` in the watchlist row, documented in the
+README as a read-only contract.
+
+- **Same decision as the refresh.** `classify_airing` is the one classifier;
+  `classify_hot` is now just its key set, and `tmdb_hot` / `fallback_hot` are
+  "has a state". So the published list can't drift from what the sweep
+  refreshes daily, and a test holds the two equal.
+- **"airing" versus "soon."** The hot rule already had two halves: an episode
+  aired within the airing window, or the next one is due within three days. A
+  "next" date that has arrived reads as airing, because the episode exists
+  even if the cache hasn't caught up. From stored data, a past air date or a
+  newly listed episode is airing and a future air date is soon. A reader that
+  wants only shows with new episodes takes "airing".
+- **No source tag.** Stored-data classification is noisier (a provider adding
+  old seasons looks like a new episode), but the reader accepted a few extra
+  entries over a more complicated contract.
+- **Absent rather than stale.** Every sweep writes the field, and with tiering
+  off it writes `null`: TMDB lookups stop then, so a list would quietly age.
+  `at` lets a reader notice sweeps have stopped altogether.
+- **No "finished" signal.** The field is written when the sweep starts
+  queueing. Neither the run lock (freed in about a minute) nor the retry chain
+  (hours on a bad day) marks the end of the provider work reliably, so readers
+  are told to run later in the day or overnight instead.

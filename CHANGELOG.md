@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - Unreleased
+
+### Added
+
+- **A public `airing` field for other plugins.** Each sweep now records which
+  watched series are airing or about to air (`"airing"` / `"soon"`, keyed by
+  series id, with the sweep's time and a contract version) in its watchlist
+  row. Other plugins can read it to focus on current episodes; see "For other
+  plugins" in the README. Nothing is published while **Prioritize refresh by
+  airing status** is off, and **Clear watchlist** clears it. The refresh
+  itself is unchanged: the same shows are refreshed daily as before.
+
+### Fixed
+
+- **`tools/show_tier.sh` no longer leaves root-owned files in the plugin
+  folder.** It runs as root inside the container, and importing the plugin
+  there wrote a `__pycache__` folder Dispatcharr's own plugin import couldn't
+  delete. The next plugin import then failed with "Permission denied" on
+  `dispatcharr_vod_episode_sweep.__backup__/__pycache__`. If you've seen that
+  error, remove the leftovers once (use your container's name):
+  `docker exec dispatcharr rm -rf /data/plugins/dispatcharr_vod_episode_sweep.__backup__ /data/plugins/dispatcharr_vod_episode_sweep/__pycache__`
+
+### Tests
+
+- 445 → 484 checks: airing versus soon from TMDB and from stored dates
+  (including a "next episode" date that has passed and one due today), the
+  published set matching the daily-refresh set exactly, the published shape
+  and its string keys, no field with tiering off, cleared with the watchlist,
+  left alone by a sweep that doesn't run, an empty list for an empty
+  watchlist, and older rows. Each new guard was mutation-checked.
+
 ## [1.2.1] - 2026-11-21
 
 For Dispatcharr 0.34, which runs plugin action buttons in a background worker
